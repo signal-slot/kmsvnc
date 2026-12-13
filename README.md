@@ -8,7 +8,7 @@ A lightweight VNC server for Linux that captures the screen directly from the KM
 - **Dumb buffer fallback** — works with simpledrm, vkms, and other drivers that lack PRIME export
 - **Linux fbdev fallback** — captures from `/dev/fb*` when DRM is unavailable entirely
 - **Minimal RFB protocol** — standard VNC clients (TigerVNC, Remmina, KRDC, etc.) connect out of the box
-- **Virtual touch input** — VNC pointer events are translated to Linux multitouch events via uinput
+- **Virtual touch or mouse input** — VNC pointer events are translated to Linux multitouch events via uinput, or with `--pointer mouse` to an absolute mouse with three buttons and a scroll wheel
 - **Virtual keyboard** — VNC key events are mapped from X11 keysyms to Linux input codes
 - **Incremental updates** — 64px tile-based dirty rectangle detection to reduce bandwidth
 - **Pixel format negotiation** — respects client `SetPixelFormat` requests (any bpp/endianness/shifts)
@@ -45,6 +45,7 @@ Then connect any VNC client to `localhost:5900`.
 --fps <fps>          Capture frame rate (default: 30)
 --listen <addr>      Listen address (default: 0.0.0.0)
 --password <pass>    Require VNC password authentication (default: no auth)
+--pointer <mode>     What the VNC pointer drives: touch or mouse (default: touch)
 ```
 
 ### Logging

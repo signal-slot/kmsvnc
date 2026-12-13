@@ -15,7 +15,7 @@ use clap::Parser;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
-use config::Config;
+use config::{Config, PointerMode};
 use frame_diff::DirtyTiles;
 use kms::capture;
 use kms::fbdev::FbdevCapture;
@@ -167,7 +167,9 @@ async fn main() -> Result<()> {
     });
 
     // Spawn input handler
-    let input_handle = tokio::spawn(async move { input_loop(&mut input_rx, width, height).await });
+    let pointer = config.pointer;
+    let input_handle =
+        tokio::spawn(async move { input_loop(&mut input_rx, width, height, pointer).await });
 
     // Share password across client tasks
     let password = Arc::new(config.password);
@@ -384,15 +386,31 @@ fn do_capture(
     }
 }
 
-async fn input_loop(input_rx: &mut mpsc::Receiver<InputEvent>, width: u32, height: u32) {
-    let mut touch = match input::touch::VirtualTouchscreen::new(width, height) {
-        Ok(t) => Some(t),
-        Err(e) => {
-            tracing::warn!("Failed to create virtual touchscreen: {e}");
-            tracing::warn!("Touch input will be disabled");
-            None
-        }
-    };
+/// The device that VNC pointer events drive.
+enum Pointer {
+    Touch(input::touch::VirtualTouchscreen),
+    Mouse(input::mouse::VirtualMouse),
+}
+
+async fn input_loop(
+    input_rx: &mut mpsc::Receiver<InputEvent>,
+    width: u32,
+    height: u32,
+    mode: PointerMode,
+) {
+    let mut pointer = match mode {
+        PointerMode::Touch => input::touch::VirtualTouchscreen::new(width, height)
+            .map(Pointer::Touch)
+            .map_err(|e| ("touchscreen", e)),
+        PointerMode::Mouse => input::mouse::VirtualMouse::new(width, height)
+            .map(Pointer::Mouse)
+            .map_err(|e| ("mouse", e)),
+    }
+    .map_err(|(what, e)| {
+        tracing::warn!("Failed to create virtual {what}: {e}");
+        tracing::warn!("Pointer input will be disabled");
+    })
+    .ok();
 
     let keyboard = match input::keyboard::VirtualKeyboard::new() {
         Ok(k) => Some(k),
@@ -406,10 +424,13 @@ async fn input_loop(input_rx: &mut mpsc::Receiver<InputEvent>, width: u32, heigh
     while let Some(event) = input_rx.recv().await {
         match event {
             InputEvent::Pointer { button_mask, x, y } => {
-                if let Some(ref mut t) = touch {
-                    if let Err(e) = t.handle_pointer(button_mask, x, y) {
-                        tracing::warn!("Touch event error: {e}");
-                    }
+                let result = match pointer {
+                    Some(Pointer::Touch(ref mut t)) => t.handle_pointer(button_mask, x, y),
+                    Some(Pointer::Mouse(ref mut m)) => m.handle_pointer(button_mask, x, y),
+                    None => Ok(()),
+                };
+                if let Err(e) = result {
+                    tracing::warn!("Pointer event error: {e}");
                 }
             }
             InputEvent::Key { down, keysym } => {
