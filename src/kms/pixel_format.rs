@@ -63,9 +63,118 @@ pub fn convert_to_bgra_into(
         DrmFourcc::Xbgr8888 => convert_xbgr8888_into(dst, src, width, height, pitch),
         DrmFourcc::Abgr8888 => convert_abgr8888_into(dst, src, width, height, pitch),
         DrmFourcc::Rgb565 => convert_rgb565_into(dst, src, width, height, pitch),
+        DrmFourcc::Xrgb2101010 | DrmFourcc::Argb2101010 => {
+            convert_2101010_into(dst, src, width, height, pitch, false)
+        }
+        DrmFourcc::Xbgr2101010 | DrmFourcc::Abgr2101010 => {
+            convert_2101010_into(dst, src, width, height, pitch, true)
+        }
         other => return Err(format!("Unsupported pixel format: {other:?}")),
     }
     Ok(())
+}
+
+/// Rearrange an Intel X-tiled surface into linear rows with the same pitch.
+///
+/// X tiles are 512 bytes wide and 8 rows tall (4 KiB), stored left to right
+/// and then top to bottom; inside a tile the 8 rows of 512 bytes follow each
+/// other. Gen8+ display hardware uses no bit-6 swizzling, so none is undone.
+/// Reads the source strictly in memory order, which keeps uncached
+/// (write-combined) mappings fast.
+pub fn detile_intel_x(dst: &mut Vec<u8>, src: &[u8], pitch: u32, height: u32) {
+    const TILE_W: usize = 512;
+    const TILE_H: usize = 8;
+    const TILE_BYTES: usize = TILE_W * TILE_H;
+
+    let pitch = pitch as usize;
+    let height = height as usize;
+    let tiles_per_row = pitch / TILE_W;
+    dst.clear();
+    dst.resize(pitch * height, 0);
+
+    for tile_row in 0..height.div_ceil(TILE_H) {
+        for tx in 0..tiles_per_row {
+            let tile = &src[(tile_row * tiles_per_row + tx) * TILE_BYTES..][..TILE_BYTES];
+            for r in 0..TILE_H {
+                let y = tile_row * TILE_H + r;
+                if y >= height {
+                    break;
+                }
+                let out = y * pitch + tx * TILE_W;
+                dst[out..out + TILE_W].copy_from_slice(&tile[r * TILE_W..(r + 1) * TILE_W]);
+            }
+        }
+    }
+}
+
+/// XRGB2101010 / XBGR2101010 (10 bits per colour, little-endian u32,
+/// [X:2][R:10][G:10][B:10] or [X:2][B:10][G:10][R:10]).
+/// Keeps the top 8 bits of each colour. Output BGRA, forced opaque.
+fn convert_2101010_into(
+    dst: &mut Vec<u8>,
+    src: &[u8],
+    width: u32,
+    height: u32,
+    pitch: u32,
+    bgr: bool,
+) {
+    let total = (width * height * 4) as usize;
+    dst.clear();
+    dst.reserve(total);
+    for y in 0..height {
+        let row = &src[(y * pitch) as usize..];
+        for px in row[..width as usize * 4].chunks_exact(4) {
+            let p = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+            let low = (p >> 2) as u8; // bits 2..9
+            let mid = (p >> 12) as u8; // bits 12..19
+            let high = (p >> 22) as u8; // bits 22..29
+            let (r, g, b) = if bgr { (low, mid, high) } else { (high, mid, low) };
+            dst.extend_from_slice(&[b, g, r, 0xFF]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build an X-tiled buffer from a linear one, the way the GPU lays it out.
+    fn tile_intel_x(linear: &[u8], pitch: usize, height: usize) -> Vec<u8> {
+        let rows = height.div_ceil(8) * 8;
+        let mut tiled = vec![0u8; pitch * rows];
+        for y in 0..height {
+            for x in 0..pitch {
+                let (tx, ty) = (x / 512, y / 8);
+                let off = (ty * (pitch / 512) + tx) * 4096 + (y % 8) * 512 + x % 512;
+                tiled[off] = linear[y * pitch + x];
+            }
+        }
+        tiled
+    }
+
+    #[test]
+    fn detile_intel_x_roundtrip() {
+        // 3 tiles wide, 13 rows (last tile row partly used).
+        let (pitch, height) = (1536usize, 13usize);
+        let linear: Vec<u8> = (0..pitch * height).map(|i| (i * 7 + i / 512) as u8).collect();
+        let tiled = tile_intel_x(&linear, pitch, height);
+        let mut out = Vec::new();
+        detile_intel_x(&mut out, &tiled, pitch as u32, height as u32);
+        assert_eq!(out, linear);
+    }
+
+    #[test]
+    fn xrgb2101010_to_bgra() {
+        // R = 0x3FF (white-ish), G = 0x200 (half), B = 0x004 (almost none)
+        let p: u32 = (0b11 << 30) | (0x3FF << 20) | (0x200 << 10) | 0x004;
+        let mut src = p.to_le_bytes().to_vec();
+        src.extend_from_slice(&[0; 4]); // padding up to pitch
+        let mut dst = Vec::new();
+        convert_to_bgra_into(&mut dst, &src, 1, 1, 8, DrmFourcc::Xrgb2101010).unwrap();
+        assert_eq!(dst, vec![0x01, 0x80, 0xFF, 0xFF]);
+        convert_to_bgra_into(&mut dst, &src, 1, 1, 8, DrmFourcc::Xbgr2101010).unwrap();
+        assert_eq!(dst, vec![0xFF, 0x80, 0x01, 0xFF]);
+    }
 }
 
 /// Row-copy for formats whose memory layout matches VNC's BGRX byte order.

@@ -302,6 +302,7 @@ dependencies = [
  "drm-ffi",
  "drm-fourcc",
  "input-linux",
+ "libc",
  "rand",
  "rustix",
  "tokio",

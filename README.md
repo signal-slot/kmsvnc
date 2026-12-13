@@ -5,6 +5,8 @@ A lightweight VNC server for Linux that captures the screen directly from the KM
 ## Features
 
 - **KMS/DRM screen capture** — reads the GPU framebuffer directly, works without a display server
+- **Overlay planes** — when the primary plane is empty (Kodi on Intel puts its GUI on an overlay plane), the topmost overlay plane is captured instead
+- **Intel X tiling** — X-tiled framebuffers are untiled in software
 - **Dumb buffer fallback** — works with simpledrm, vkms, and other drivers that lack PRIME export
 - **Linux fbdev fallback** — captures from `/dev/fb*` when DRM is unavailable entirely
 - **Minimal RFB protocol** — standard VNC clients (TigerVNC, Remmina, KRDC, etc.) connect out of the box
@@ -12,7 +14,7 @@ A lightweight VNC server for Linux that captures the screen directly from the KM
 - **Virtual keyboard** — VNC key events are mapped from X11 keysyms to Linux input codes
 - **Incremental updates** — 64px tile-based dirty rectangle detection to reduce bandwidth
 - **Pixel format negotiation** — respects client `SetPixelFormat` requests (any bpp/endianness/shifts)
-- **Multiple DRM formats** — XRGB8888, ARGB8888, XBGR8888, ABGR8888, RGB565
+- **Multiple DRM formats** — XRGB8888, ARGB8888, XBGR8888, ABGR8888, RGB565, and the 10-bit XRGB2101010, ARGB2101010, XBGR2101010, ABGR2101010
 - **VNC authentication** — optional password-based authentication (RFB Security Type 2, DES challenge-response)
 
 ## Installation

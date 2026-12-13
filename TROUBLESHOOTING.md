@@ -16,9 +16,9 @@ sudo $(which kmsvnc)
   sudo setcap cap_sys_admin+ep $(which kmsvnc)
   ```
 
-## "Framebuffer has non-linear modifier"
+## "Framebuffer has modifier ..."
 
-The GPU is using a tiled/compressed framebuffer layout that cannot be read via mmap. This is common with Intel and AMD GPUs using modifiers like `I915_FORMAT_MOD_Y_TILED`. Possible workarounds:
+The GPU is using a tiled/compressed framebuffer layout that cannot be read via mmap. Linear and Intel X-tiled (`I915_FORMAT_MOD_X_TILED`) buffers are supported; others, like `I915_FORMAT_MOD_Y_TILED` or compressed (CCS) layouts on Intel and AMD, are not. Possible workarounds:
 
 - Force the compositor to use a linear framebuffer (e.g., `KWIN_DRM_NO_MODIFIERS=1` for KDE)
 - Try a different DRM device with `--device /dev/dri/card1`
