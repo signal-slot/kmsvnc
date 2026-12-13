@@ -1,9 +1,18 @@
-use clap::Parser;
+use clap::{Parser, ValueEnum};
+
+/// What VNC pointer events drive on the target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum PointerMode {
+    /// A touchscreen: pressing the left button touches the screen.
+    Touch,
+    /// A mouse with a cursor, three buttons and a scroll wheel.
+    Mouse,
+}
 
 #[derive(Parser, Debug)]
 #[command(
     name = "kmsvnc",
-    about = "KMS-based VNC server with touch & keyboard input"
+    about = "KMS-based VNC server with touch/mouse & keyboard input"
 )]
 pub struct Config {
     /// DRM device path (e.g. /dev/dri/card0). Auto-detects if not specified.
@@ -25,4 +34,8 @@ pub struct Config {
     /// VNC password for authentication (Type 2). No auth if omitted.
     #[arg(long)]
     pub password: Option<String>,
+
+    /// Input device that the VNC pointer drives
+    #[arg(long, value_enum, default_value_t = PointerMode::Touch)]
+    pub pointer: PointerMode,
 }
