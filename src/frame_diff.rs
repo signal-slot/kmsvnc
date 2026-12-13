@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const TILE_SIZE: u32 = 64;
 
 /// A dirty rectangle (coordinates only, no pixel data).
+#[derive(Clone, Copy, Debug)]
 pub struct DirtyRect {
     pub x: u16,
     pub y: u16,
@@ -62,31 +63,110 @@ impl DirtyTiles {
     }
 
     /// Atomically drain all dirty bits and convert to DirtyRect list.
+    ///
+    /// Neighbouring dirty tiles are merged: runs of tiles in a tile row become
+    /// one rectangle, and a run that spans the same columns as a run in the
+    /// row above extends that rectangle downwards. A fully changed screen is
+    /// then a single rectangle, which matters for encodings with a per-rect
+    /// cost (JPEG headers, rect headers).
     pub fn drain_to_rects(&self) -> Vec<DirtyRect> {
         // Atomically swap all words to 0
         let mut words = [0u64; 8];
         for (i, w) in words.iter_mut().enumerate() {
             *w = self.bits[i].swap(0, Ordering::Relaxed);
         }
+        let dirty = |tx: u32, ty: u32| {
+            let idx = (ty * self.tiles_x + tx) as usize;
+            words[idx / 64] & (1 << (idx % 64)) != 0
+        };
 
-        let mut rects = Vec::new();
+        // Rectangles in tile units: (tx0, tx1 exclusive, ty0, ty1 exclusive).
+        let mut done: Vec<(u32, u32, u32, u32)> = Vec::new();
+        let mut open: Vec<(u32, u32, u32, u32)> = Vec::new();
         for ty in 0..self.tiles_y {
-            for tx in 0..self.tiles_x {
-                let idx = (ty * self.tiles_x + tx) as usize;
-                let word = idx / 64;
-                let bit = idx % 64;
-                if words[word] & (1 << bit) != 0 {
-                    let x0 = tx * TILE_SIZE;
-                    let y0 = ty * TILE_SIZE;
-                    rects.push(DirtyRect {
-                        x: x0 as u16,
-                        y: y0 as u16,
-                        width: TILE_SIZE.min(self.width - x0) as u16,
-                        height: TILE_SIZE.min(self.height - y0) as u16,
-                    });
+            let mut runs = Vec::new();
+            let mut tx = 0;
+            while tx < self.tiles_x {
+                if dirty(tx, ty) {
+                    let start = tx;
+                    while tx < self.tiles_x && dirty(tx, ty) {
+                        tx += 1;
+                    }
+                    runs.push((start, tx));
+                } else {
+                    tx += 1;
                 }
             }
+            let mut next_open = Vec::with_capacity(runs.len());
+            for (x0, x1) in runs {
+                match open.iter().position(|r| r.0 == x0 && r.1 == x1) {
+                    Some(i) => {
+                        let mut r = open.swap_remove(i);
+                        r.3 = ty + 1;
+                        next_open.push(r);
+                    }
+                    None => next_open.push((x0, x1, ty, ty + 1)),
+                }
+            }
+            done.append(&mut open);
+            open = next_open;
         }
-        rects
+        done.append(&mut open);
+        done.sort_by_key(|r| (r.2, r.0));
+
+        done.into_iter()
+            .map(|(tx0, tx1, ty0, ty1)| {
+                let x0 = tx0 * TILE_SIZE;
+                let y0 = ty0 * TILE_SIZE;
+                let x1 = (tx1 * TILE_SIZE).min(self.width);
+                let y1 = (ty1 * TILE_SIZE).min(self.height);
+                DirtyRect {
+                    x: x0 as u16,
+                    y: y0 as u16,
+                    width: (x1 - x0) as u16,
+                    height: (y1 - y0) as u16,
+                }
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rects(dt: &DirtyTiles) -> Vec<(u16, u16, u16, u16)> {
+        dt.drain_to_rects()
+            .into_iter()
+            .map(|r| (r.x, r.y, r.width, r.height))
+            .collect()
+    }
+
+    #[test]
+    fn whole_screen_is_one_rect() {
+        let dt = DirtyTiles::new(1920, 1080);
+        dt.set_all();
+        assert_eq!(rects(&dt), vec![(0, 0, 1920, 1080)]);
+        assert!(rects(&dt).is_empty());
+    }
+
+    #[test]
+    fn runs_merge_across_and_down() {
+        // 4 x 3 tiles: a 2x2 block at the top left, a lone tile bottom right.
+        let dt = DirtyTiles::new(256, 192);
+        for idx in [0, 1, 4, 5, 11] {
+            dt.set(idx);
+        }
+        assert_eq!(rects(&dt), vec![(0, 0, 128, 128), (192, 128, 64, 64)]);
+    }
+
+    #[test]
+    fn different_runs_stay_separate() {
+        // Row 0: tiles 0-2; row 1: tiles 1-2 only.
+        let dt = DirtyTiles::new(192, 128);
+        for idx in [0, 1, 2, 4, 5] {
+            dt.set(idx);
+        }
+        assert_eq!(rects(&dt), vec![(0, 0, 192, 64), (64, 64, 128, 64)]);
     }
 }
