@@ -8,6 +8,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 
+use super::encode::{ClientEncodings, RectEncoder};
 use crate::frame_diff::{self, DirtyTiles};
 
 /// Input event forwarded from VNC client to the input subsystem.
@@ -19,22 +20,24 @@ pub enum InputEvent {
 
 /// Client-negotiated pixel format.
 #[derive(Clone, Debug)]
-struct ClientPixelFormat {
-    bpp: u8,
-    big_endian: bool,
-    red_max: u16,
-    green_max: u16,
-    blue_max: u16,
-    red_shift: u8,
-    green_shift: u8,
-    blue_shift: u8,
+pub(crate) struct ClientPixelFormat {
+    pub bpp: u8,
+    pub depth: u8,
+    pub big_endian: bool,
+    pub red_max: u16,
+    pub green_max: u16,
+    pub blue_max: u16,
+    pub red_shift: u8,
+    pub green_shift: u8,
+    pub blue_shift: u8,
 }
 
 impl ClientPixelFormat {
     /// Our server's default: 32bpp LE, red=16, green=8, blue=0 (BGRX byte order).
-    fn server_default() -> Self {
+    pub fn server_default() -> Self {
         Self {
             bpp: 32,
+            depth: 24,
             big_endian: false,
             red_max: 255,
             green_max: 255,
@@ -48,7 +51,8 @@ impl ClientPixelFormat {
     fn from_bytes(buf: &[u8]) -> Self {
         Self {
             bpp: buf[0],
-            // buf[1] = depth, buf[3] = true-colour (we assume true-colour)
+            depth: buf[1],
+            // buf[3] = true-colour (we assume true-colour)
             big_endian: buf[2] != 0,
             red_max: u16::from_be_bytes([buf[4], buf[5]]),
             green_max: u16::from_be_bytes([buf[6], buf[7]]),
@@ -59,7 +63,7 @@ impl ClientPixelFormat {
         }
     }
 
-    fn matches_server_default(&self) -> bool {
+    pub fn matches_server_default(&self) -> bool {
         self.bpp == 32
             && !self.big_endian
             && self.red_max == 255
@@ -73,7 +77,7 @@ impl ClientPixelFormat {
 
 /// Convert one row of BGRA pixel data to the client's requested pixel format.
 /// Reuses `out` buffer to avoid per-row allocation.
-fn convert_row_into(bgra_row: &[u8], pf: &ClientPixelFormat, out: &mut Vec<u8>) {
+pub(crate) fn convert_row_into(bgra_row: &[u8], pf: &ClientPixelFormat, out: &mut Vec<u8>) {
     let bytes_pp = (pf.bpp / 8) as usize;
     let num_pixels = bgra_row.len() / 4;
     out.clear();
@@ -370,9 +374,10 @@ pub async fn handle_client(
     let mut writer = BufWriter::with_capacity(65536, writer);
     let (update_req_tx, mut update_req_rx) = mpsc::channel::<bool>(4);
     let (pf_tx, pf_rx) = watch::channel(ClientPixelFormat::server_default());
+    let (enc_tx, enc_rx) = watch::channel(ClientEncodings::default());
 
     let reader_handle = tokio::spawn(async move {
-        let r = read_client_messages(reader, update_req_tx, input_tx, pf_tx).await;
+        let r = read_client_messages(reader, update_req_tx, input_tx, pf_tx, enc_tx).await;
         if let Err(e) = &r {
             tracing::debug!("Client reader ended: {e}");
         }
@@ -381,8 +386,10 @@ pub async fn handle_client(
 
     let stride = width as usize * 4;
 
-    // Reusable buffer for pixel format conversion
-    let mut convert_buf = Vec::new();
+    // Per-connection encoder state and output buffer
+    let mut encoder = RectEncoder::default();
+    let mut body = Vec::new();
+    let mut last_encoding = None;
 
     let writer_loop = async {
         loop {
@@ -426,46 +433,29 @@ pub async fn handle_client(
                 }]
             };
 
-            // Get current client pixel format
+            // Current client pixel format and encodings
             let pf = pf_rx.borrow().clone();
-            let need_convert = !pf.matches_server_default();
+            let encs = enc_rx.borrow().clone();
+            let encoding = encs.choose(&pf);
+            if last_encoding != Some(encoding) {
+                tracing::info!("Sending updates as {}", ClientEncodings::name(encoding));
+                last_encoding = Some(encoding);
+            }
 
-            // Build FramebufferUpdate
-            let num_rects = rects.len() as u16;
+            body.clear();
+            let mut num_rects: usize = 0;
+            for rect in &rects {
+                num_rects += encoder
+                    .encode(&mut body, &frame, stride, rect, &pf, &encs, encoding)?
+                    as usize;
+            }
+            let num_rects = u16::try_from(num_rects).context("too many rectangles")?;
+
+            // FramebufferUpdate: type 0, padding, number of rectangles
             let mut hdr = [0u8; 4];
-            hdr[0] = 0; // type
             hdr[2..4].copy_from_slice(&num_rects.to_be_bytes());
             writer.write_all(&hdr).await.context("write fb header")?;
-
-            for rect in &rects {
-                let mut rhdr = [0u8; 12];
-                rhdr[0..2].copy_from_slice(&rect.x.to_be_bytes());
-                rhdr[2..4].copy_from_slice(&rect.y.to_be_bytes());
-                rhdr[4..6].copy_from_slice(&rect.width.to_be_bytes());
-                rhdr[6..8].copy_from_slice(&rect.height.to_be_bytes());
-                rhdr[8..12].copy_from_slice(&0i32.to_be_bytes()); // Raw encoding
-                writer.write_all(&rhdr).await.context("write rect header")?;
-
-                // Write tile data directly from frame buffer, row by row
-                for row in rect.y..rect.y + rect.height {
-                    let start = row as usize * stride + rect.x as usize * 4;
-                    let end = start + rect.width as usize * 4;
-                    let bgra_row = &frame[start..end];
-
-                    if need_convert {
-                        convert_row_into(bgra_row, &pf, &mut convert_buf);
-                        writer
-                            .write_all(&convert_buf)
-                            .await
-                            .context("write rect data")?;
-                    } else {
-                        writer
-                            .write_all(bgra_row)
-                            .await
-                            .context("write rect data")?;
-                    }
-                }
-            }
+            writer.write_all(&body).await.context("write rect data")?;
 
             writer.flush().await.ok();
         }
@@ -488,6 +478,7 @@ async fn read_client_messages(
     update_req_tx: mpsc::Sender<bool>,
     input_tx: mpsc::Sender<InputEvent>,
     pf_tx: watch::Sender<ClientPixelFormat>,
+    enc_tx: watch::Sender<ClientEncodings>,
 ) -> Result<()> {
     loop {
         let mut msg_type = [0u8; 1];
@@ -532,6 +523,12 @@ async fn read_client_messages(
                     .read_exact(&mut enc_buf)
                     .await
                     .context("read SetEncodings body")?;
+                let list: Vec<i32> = enc_buf
+                    .chunks_exact(4)
+                    .map(|c| i32::from_be_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                tracing::info!("Client SetEncodings: {list:?}");
+                let _ = enc_tx.send(ClientEncodings::from_list(&list));
             }
             // FramebufferUpdateRequest
             3 => {
@@ -582,6 +579,113 @@ async fn read_client_messages(
             other => {
                 bail!("Unknown client message type: {other}");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame_diff::TILE_SIZE;
+
+    const W: u32 = 1280;
+    const H: u32 = 720;
+
+    /// A frame with a smooth gradient, flat areas, sharp small detail and noise.
+    fn test_pattern(step: u32) -> Vec<u8> {
+        let mut f = vec![0u8; (W * H * 4) as usize];
+        let mut seed = 12345u32;
+        for y in 0..H {
+            for x in 0..W {
+                let (b, g, r) = if x < W / 2 {
+                    ((x * 255 / (W / 2)) as u8, (y * 255 / H) as u8, 128)
+                } else if y < H / 2 {
+                    if (x / 8 + y / 8) % 2 == 0 { (20, 30, 200) } else { (240, 240, 240) }
+                } else if x < W * 3 / 4 {
+                    (10, 10, 10)
+                } else {
+                    seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                    ((seed >> 16) as u8, (seed >> 8) as u8, (seed >> 24) as u8)
+                };
+                let i = ((y * W + x) * 4) as usize;
+                f[i..i + 4].copy_from_slice(&[b, g, r, 0xFF]);
+            }
+        }
+        // A moving yellow square, so incremental updates have something to send.
+        let sx = 100 + step * 40;
+        for y in 300..400 {
+            for x in sx..sx + 100 {
+                let i = ((y * W + x) * 4) as usize;
+                f[i..i + 4].copy_from_slice(&[0, 220, 255, 0xFF]);
+            }
+        }
+        f
+    }
+
+    /// Serve the test pattern to an outside VNC client, for checking the
+    /// encoders against an independent decoder:
+    /// KMSVNC_TEST_PORT=5999 cargo test serve_test_pattern -- --ignored --nocapture
+    /// The expected frames are written to $KMSVNC_TEST_DIR/frame-<n>.bgra.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn serve_test_pattern() {
+        let port: u16 = std::env::var("KMSVNC_TEST_PORT").unwrap().parse().unwrap();
+        let dir = std::env::var("KMSVNC_TEST_DIR").unwrap();
+        let password = std::env::var("KMSVNC_TEST_PASSWORD").ok();
+
+        let first = test_pattern(0);
+        std::fs::write(format!("{dir}/frame-0.bgra"), &first).unwrap();
+        let (frame_tx, frame_rx) = watch::channel(Arc::new(first));
+        let (capture_req_tx, capture_req_rx) = std::sync::mpsc::channel::<()>();
+        let (input_tx, mut input_rx) = mpsc::channel::<InputEvent>(16);
+        let dirty_tiles = Arc::new(DirtyTiles::new(W, H));
+
+        // Each capture request moves the square one step (cycling through 6
+        // positions) and marks the tiles that differ.
+        let dt = dirty_tiles.clone();
+        let dir2 = dir.clone();
+        std::thread::spawn(move || {
+            let tiles_x = W.div_ceil(TILE_SIZE);
+            let mut step = 0;
+            let mut prev = test_pattern(0);
+            while capture_req_rx.recv().is_ok() {
+                step = (step + 1) % 6;
+                let frame = test_pattern(step);
+                std::fs::write(format!("{dir2}/frame-{step}.bgra"), &frame).unwrap();
+                for ty in 0..H.div_ceil(TILE_SIZE) {
+                    for tx in 0..tiles_x {
+                        let changed = (ty * TILE_SIZE..((ty + 1) * TILE_SIZE).min(H)).any(|y| {
+                            let a = ((y * W + tx * TILE_SIZE) * 4) as usize;
+                            let b = ((y * W + ((tx + 1) * TILE_SIZE).min(W)) * 4) as usize;
+                            prev[a..b] != frame[a..b]
+                        });
+                        if changed {
+                            dt.set((ty * tiles_x + tx) as usize);
+                        }
+                    }
+                }
+                prev = frame.clone();
+                frame_tx.send_replace(Arc::new(frame));
+            }
+        });
+        tokio::spawn(async move { while input_rx.recv().await.is_some() {} });
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        eprintln!("test server on 127.0.0.1:{port}");
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let r = handle_client(
+                stream,
+                W as u16,
+                H as u16,
+                frame_rx.clone(),
+                capture_req_tx.clone(),
+                input_tx.clone(),
+                password.as_deref(),
+                dirty_tiles.clone(),
+            )
+            .await;
+            eprintln!("client done: {r:?}");
         }
     }
 }
