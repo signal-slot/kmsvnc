@@ -44,7 +44,9 @@ Then connect any VNC client to `localhost:5900`.
 --port <port>        VNC listen port (default: 5900)
 --fps <fps>          Capture frame rate (default: 30)
 --listen <addr>      Listen address (default: 0.0.0.0)
---password <pass>    Require VNC password authentication (default: no auth)
+--password <pass>    Require VNC password authentication (default: no auth);
+                     the KMSVNC_PASSWORD environment variable works too and
+                     keeps the password out of the process list
 ```
 
 ### Logging

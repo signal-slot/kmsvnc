@@ -13,7 +13,7 @@ drm-fourcc = "2.2"
 rustix = { version = "0.38", features = ["mm"] }
 input-linux = "0.7"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "signal"] }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"
 anyhow = "1"
