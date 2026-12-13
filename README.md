@@ -11,6 +11,7 @@ A lightweight VNC server for Linux that captures the screen directly from the KM
 - **Virtual touch input** — VNC pointer events are translated to Linux multitouch events via uinput
 - **Virtual keyboard** — VNC key events are mapped from X11 keysyms to Linux input codes
 - **Incremental updates** — 64px tile-based dirty rectangle detection to reduce bandwidth
+- **Compression** — Tight (JPEG) when the client asks for a JPEG quality level, ZRLE otherwise, Raw as a fallback, in the client's order of preference
 - **Pixel format negotiation** — respects client `SetPixelFormat` requests (any bpp/endianness/shifts)
 - **Multiple DRM formats** — XRGB8888, ARGB8888, XBGR8888, ABGR8888, RGB565
 - **VNC authentication** — optional password-based authentication (RFB Security Type 2, DES challenge-response)
@@ -58,7 +59,7 @@ RUST_LOG=debug sudo $(which kmsvnc)   # detailed diagnostics
 
 ## Limitations
 
-- Raw encoding only (no compression — best used on LAN)
+- Tight is used only with JPEG (and solid fills), not with its zlib modes
 - No encryption (VNC authentication uses DES challenge-response but traffic is unencrypted — use SSH tunneling for security)
 - Uses the first connected display output
 - Clipboard forwarding not implemented
